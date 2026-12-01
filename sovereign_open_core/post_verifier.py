@@ -1,7 +1,9 @@
 """Stage 10 Deterministic Post-Generation Integrity Verifier & KRW 10x Zero-Drop Guard.
 
 Catches out-of-bounds citations, ungrounded statutory articles, 10x comma/Korean-unit magnitude shifts
-(e.g., 78,000,000 -> '78,000만 원' even when raw digits also appear), and rounding drift without external deps.
+(e.g., 78,000,000 -> '78,000만 원' even when raw digits also appear), rounding drift, and 7-flag L3
+boolean polarity inversions while excluding YYYYMMDD vault document IDs and calendar date tokens,
+using Python standard library only.
 """
 from __future__ import annotations
 
@@ -77,6 +79,11 @@ def _correct_krw_magnitude_shifts_from_query(
 
 _CITATION_TAG_RE = re.compile(r"\[?\s*근거\s*자산\s*#\s*(\d+)\s*(?:\|[^\]]*)?\]?")
 _STATUTE_ARTICLE_RE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
+_VAULT_DOC_ID_RE = re.compile(r"\b(?:19|20)\d{6}-[A-Za-z0-9][A-Za-z0-9_-]*")
+_CALENDAR_DATE_TOKEN_RE = re.compile(
+    r"\b(?:19|20)\d{2}[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])\b"
+    r"|\b(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?![0-9]|,\d|\.\d|\s*(?:억|만|천|원|%|프로))"
+)
 _KOREAN_NUMBER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_#-])([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*(억\s*원|억|만\s*원|만|천\s*원|천|원|%|프로|일|개월|년|배|점)?"
 )
@@ -95,10 +102,13 @@ def _extract_numeric_mentions(text: str) -> List[Tuple[str, float, str]]:
     """
     Returns `(raw_display, scaled_float_value, unit_str)` from Korean/English prose,
     handling comma separators and Korean unit multipliers (`억`, `만`, `천`).
-     Strips `[근거 자산 #k]` and `제N조` first so structural indices aren't mistaken for amounts.
+    Strips `[근거 자산 #k]`, `제N조`, `YYYYMMDD-*` vault document IDs, and calendar date tokens
+    first so structural IDs/dates aren't mistaken for monetary amounts.
     """
     cleaned = _CITATION_TAG_RE.sub(" ", text or "")
     cleaned = _STATUTE_ARTICLE_RE.sub(" ", cleaned)
+    cleaned = _VAULT_DOC_ID_RE.sub(" ", cleaned)
+    cleaned = _CALENDAR_DATE_TOKEN_RE.sub(" ", cleaned)
     # Normalize negative currency notation like '-$105,742.5' / '-₩50,000' so unary minus stays attached to digits.
     cleaned = re.sub(r"([\-−])\s*([$₩€£])\s*(\d)", r"\2-\3", cleaned)
     # Also handle compound Korean currency like '1억 8,000만' or '-10억 5,000만 원' -> 180,000,000
@@ -154,6 +164,148 @@ def _flatten_l3_numeric_outputs(obj: object, prefix: str = "") -> List[Tuple[str
             sub_p = f"{prefix}[{idx}]"
             items.extend(_flatten_l3_numeric_outputs(v, sub_p))
     return items
+
+
+def _flatten_l3_boolean_outputs(obj: object, prefix: str = "") -> List[Tuple[str, str, bool]]:
+    """Extracts `(full_path, leaf_key, bool_value)` tuples from deterministic L3 Python outputs."""
+    items: List[Tuple[str, str, bool]] = []
+    if isinstance(obj, bool):
+        leaf = prefix.rsplit(".", 1)[-1] if prefix else "value"
+        items.append((prefix or "value", leaf, obj))
+        return items
+    if obj is None or isinstance(obj, (int, float, str)):
+        return items
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            sub_p = f"{prefix}.{k}" if prefix else str(k)
+            items.extend(_flatten_l3_boolean_outputs(v, sub_p))
+    elif isinstance(obj, (list, tuple)):
+        for idx, v in enumerate(obj[:10]):
+            sub_p = f"{prefix}[{idx}]"
+            items.extend(_flatten_l3_boolean_outputs(v, sub_p))
+    return items
+
+
+_L3_BOOL_NEG_TOKEN_RE = re.compile(
+    r"(?:적용\s*되지\s*않|적용\s*안\s*[됨됩]|적용\s*받지\s*못|적용\s*불가|적용\s*제외|적용\s*대상\s*아님|"
+    r"미적용|배제|해제|면제|불가|없습니다|없음|않습니다|않음|아닙니다|아니며|성립\s*하지\s*않|"
+    r"보호\s*되지\s*않|인정\s*되지\s*않|완성\s*되지\s*않|소멸(?!\s*(?:시효|되었)))"
+)
+
+_L3_BOOLEAN_POLARITY_RULES: Dict[str, Dict[str, object]] = {
+    "rent_5pct_cap_applies": {
+        "label": "상가임대차 5% 증액 상한 적용 여부",
+        "false_contradiction_re": re.compile(
+            r"(?:5%|5\s*퍼센트|임대료\s*증액|차임\s*증액|증액\s*청구)[^\n.!?]{0,28}"
+            r"(?:상한|제한)[^\n.!?]{0,16}(?:적용\s*됩|적용\s*받|적용\s*가능|적용\s*대상|적용됨|유지\s*됩|제한\s*됩)"
+        ),
+        "false_hypothetical_re": re.compile(
+            r"(?:이하(?:일|인|라면|의\s*경우|에\s*해당|일\s*때)|초과\s*하지\s*않|미만(?:일|인|라면|일\s*때)|만약|가정하면|원칙적(?:으로|으로는))"
+        ),
+        "true_contradiction_re": re.compile(
+            r"(?:5%|5\s*퍼센트|임대료\s*증액|차임\s*증액)[^\n.!?]{0,28}"
+            r"(?:상한|제한)[^\n.!?]{0,18}(?:적용\s*되지\s*않|적용\s*안\s*[됨됩]|적용\s*불가|미적용|배제|해제|적용\s*받지\s*못)"
+        ),
+        "true_hypothetical_re": re.compile(
+            r"(?:초과(?:할|한|하면|하는\s*경우|시)|넘(?:으면|는\s*경우|을\s*때)|만약|가정하면)"
+        ),
+        "expected_false": "환산보증금 초과로 5% 증액 상한이 적용되지 않음(해제·미적용)",
+        "expected_true": "환산보증금 기준 이하로 5% 증액 상한이 적용됨",
+    },
+    "renewal_right_10yr_active": {
+        "label": "10년 계약갱신요구권 인정 여부",
+        "false_contradiction_re": re.compile(
+            r"(?:10년\s*)?계약\s*갱신\s*요구권[^\n.!?]{0,18}(?:적용\s*됩|인정\s*됩|유지\s*됩|보호\s*됩|행사\s*할\s*수\s*있|가능\s*합)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:10년\s*이내|연체\s*없|만약|원칙적)"),
+        "true_contradiction_re": re.compile(
+            r"(?:10년\s*)?계약\s*갱신\s*요구권[^\n.!?]{0,18}(?:적용\s*되지\s*않|인정\s*되지\s*않|보호\s*되지\s*않|배제|불가|없습니다|소멸|행사\s*할\s*수\s*없)"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:3기\s*이상|연체|재건축|철거|만약|예외적)"),
+        "expected_false": "10년 계약갱신요구권 행사 불가(배제/소멸)",
+        "expected_true": "환산보증금 초과 여부와 무관하게 10년 계약갱신요구권 유지·적용됨",
+    },
+    "goodwill_opportunity_protected": {
+        "label": "권리금 회수 기회 보호 여부",
+        "false_contradiction_re": re.compile(
+            r"권리금(?:\s*회수(?:\s*기회)?)?[^\n.!?]{0,18}(?:보호\s*됩|인정\s*됩|보장\s*됩|적용\s*됩|청구\s*할\s*수\s*있)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:일반\s*상가|원칙적|만약|아니라면)"),
+        "true_contradiction_re": re.compile(
+            r"권리금(?:\s*회수(?:\s*기회)?)?[^\n.!?]{0,18}(?:보호\s*되지\s*않|인정\s*되지\s*않|적용\s*되지\s*않|배제|불가|없습니다|제외)"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:대규모\s*점포|국공유|전대|3기|연체|만약|예외)"),
+        "expected_false": "법정 배제 사유로 권리금 회수 기회 보호 불가",
+        "expected_true": "환산보증금 초과 여부와 무관하게 권리금 회수 기회 보호 적용됨",
+    },
+    "statutory_linkage_mandated_10pct": {
+        "label": "납품대금 연동제 강행 적용 여부",
+        "false_contradiction_re": re.compile(
+            r"납품\s*대금\s*연동제[^\n.!?]{0,20}(?:강행\s*적용\s*됩|의무\s*적용\s*됩|적용\s*됩|대상\s*입)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:10%\s*이상|이상인\s*경우|만약)"),
+        "true_contradiction_re": re.compile(
+            r"납품\s*대금\s*연동제[^\n.!?]{0,20}(?:적용\s*되지\s*않|미적용|대상\s*아님|제외\s*됩|배제)"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:10%\s*미만|미만인\s*경우|소액|만약)"),
+        "expected_false": "주요 원재료 비중 10% 미만으로 납품대금 연동제 의무 대상 아님",
+        "expected_true": "주요 원재료 비중 10% 이상으로 납품대금 연동제 강행 적용(연동배제 특약 무효)",
+    },
+    "mold_lien_enforceable": {
+        "label": "민법 제320조 금형 유치권 성립 여부",
+        "false_contradiction_re": re.compile(
+            r"(?:금형\s*)?유치권[^\n.!?]{0,18}(?:성립\s*합|행사\s*가능|인정\s*됩|유지\s*됩)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:점유(?:를|하고)\s*유지|점유\s*중이라면|만약)"),
+        "true_contradiction_re": re.compile(
+            r"(?:금형\s*)?유치권[^\n.!?]{0,18}(?:성립\s*하지\s*않|소멸|행사\s*불가|인정\s*되지\s*않|행사\s*할\s*수\s*없)"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:점유\s*상실|반환하면|점유하지\s*않|만약)"),
+        "expected_false": "점유 상실 등으로 금형 유치권 성립 불가(소멸)",
+        "expected_true": "적법 점유 유지로 민법 제320조 금형 유치권 성립·행사 가능",
+    },
+    "lsa_5_or_more_phase_active": {
+        "label": "상시근로자 5인 이상 근로기준법 상전이 적용 여부",
+        "false_contradiction_re": re.compile(
+            r"5인\s*이상[^\n.!?]{0,20}(?:상전이|전면\s*적용\s*됩|해당\s*합)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:5인\s*이상(?:일|인)\s*경우|넘으면|만약)"),
+        "true_contradiction_re": re.compile(
+            r"(?:5인\s*미만[^\n.!?]{0,18}(?:적용\s*됩|유지\s*됩|해당\s*합)|근로기준법[^\n.!?]{0,18}(?:미적용|적용\s*제외))"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:5인\s*미만(?:일|인)\s*경우|만약)"),
+        "expected_false": "상시근로자 5인 미만 사업장으로 5인 이상 전면 적용 미해당",
+        "expected_true": "상시근로자 5인 이상 상전이 발동(가산수당 +50% · 연차 · 해고제한 적용)",
+    },
+    "claim_3yr_prescription_expired": {
+        "label": "하도급·공사대금 3년 단기소멸시효 완성 여부",
+        "false_contradiction_re": re.compile(
+            r"소멸\s*시효[^\n.!?]{0,16}(?:완성\s*되었|만료\s*되었|도과\s*되었|소멸\s*되었)"
+        ),
+        "false_hypothetical_re": re.compile(r"(?:지나면|경과하면|도과하면|만약)"),
+        "true_contradiction_re": re.compile(
+            r"소멸\s*시효[^\n.!?]{0,16}(?:완성\s*되지\s*않|남아\s*있|만료\s*되지\s*않)"
+        ),
+        "true_hypothetical_re": re.compile(r"(?:중단|가압류|재판상\s*청구|만약)"),
+        "expected_false": "3년 단기소멸시효 미완성(청구 가능)",
+        "expected_true": "3년 단기소멸시효 완성(도과)",
+    },
+}
+
+
+def _split_korean_clauses_for_polarity(text: str) -> List[str]:
+    """Splits Korean prose into declarative clauses so sentence-level polarity flips are caught cleanly."""
+    if not text:
+        return []
+    raw_lines = [ln.strip() for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+    clauses: List[str] = []
+    for ln in raw_lines:
+        parts = re.split(r"(?<=[.!?])\s+|(?<=다\.)\s*|(?<=요\.)\s*", ln)
+        for p in parts:
+            ps = p.strip()
+            if len(ps) >= 6:
+                clauses.append(ps)
+    return clauses
 
 
 def _numbers_match(a: float, b: float, rel_tol: float = 1.5e-4, abs_tol: float = 0.015) -> bool:
@@ -367,16 +519,76 @@ def verify_generated_answer_integrity(
         sample_req = ", ".join(f"{fp}={fv}" for fp, fv in auth_scalars[:3])
         violations.append(f"L3 파이썬 검증 결과 수치가 본문 답변에 단 1개도 인용되지 않음 (필수 반영 후보: {sample_req})")
 
+    # 4. L3 Deterministic Boolean Polarity Cross-Verification (Catches sign inversions like
+    #    `rent_5pct_cap_applies=False` contradicted by prose claiming '5% 상한이 적용됩니다')
+    auth_booleans: List[Tuple[str, str, bool]] = []
+    for r in runs_list:
+        fn_name = str(r.get("func", "l3"))
+        auth_booleans.extend(_flatten_l3_boolean_outputs(r.get("result", {}), fn_name))
+
+    checked_booleans: List[Dict[str, object]] = []
+    boolean_contradictions: List[Dict[str, object]] = []
+    answer_clauses = _split_korean_clauses_for_polarity(clean_ans)
+    for bpath, leaf_key, bval in auth_booleans:
+        rule = _L3_BOOLEAN_POLARITY_RULES.get(leaf_key)
+        if not rule:
+            continue
+        checked_booleans.append({"field": bpath, "key": leaf_key, "value": bval})
+        if bval is False:
+            contra_re = rule["false_contradiction_re"]
+            hypo_re = rule["false_hypothetical_re"]
+            expected_ko = str(rule["expected_false"])
+        else:
+            contra_re = rule["true_contradiction_re"]
+            hypo_re = rule["true_hypothetical_re"]
+            expected_ko = str(rule["expected_true"])
+        for clause in answer_clauses:
+            m_con = contra_re.search(clause)  # type: ignore[union-attr]
+            if not m_con:
+                continue
+            prefix_ctx = clause[: m_con.start()]
+            if hypo_re.search(prefix_ctx):  # type: ignore[union-attr]
+                continue
+            if bval is False:
+                span_tail = clause[m_con.start() : min(len(clause), m_con.end() + 10)]
+                if _L3_BOOL_NEG_TOKEN_RE.search(span_tail):
+                    continue
+            boolean_contradictions.append(
+                {
+                    "field": bpath,
+                    "key": leaf_key,
+                    "label": str(rule["label"]),
+                    "authoritative_bool": bval,
+                    "expected_korean": expected_ko,
+                    "contradicting_span": m_con.group(0).strip(),
+                    "clause": clause[:160],
+                }
+            )
+            violations.append(
+                f"L3 파이썬 불리언 판정 극성 모순 감지: {bpath}={bval} ({expected_ko})인데 "
+                f"답변 본문에 '{m_con.group(0).strip()}'로 반대 서술됨"
+            )
+            break
+
     passed = len(violations) == 0
     correction_prompt = ""
     if not passed:
         bullet_v = "\n".join(f"- {v}" for v in violations)
+        bool_fix_lines = ""
+        if boolean_contradictions:
+            directives = "\n".join(
+                f"  * {bc['label']} ({bc['key']}={bc['authoritative_bool']}): 반드시 \"{bc['expected_korean']}\"으로 결론 첫 문장부터 일관되게 명시하고, "
+                f"모순 표현('{bc['contradicting_span']}')은 절대 쓰지 마십시오."
+                for bc in boolean_contradictions
+            )
+            bool_fix_lines = f"\n[필수 불리언 결론 교정]\n{directives}\n"
         correction_prompt = (
             "[🚨 사후 결정론적 무결성 역검증 위반 감지 — 즉시 교정 작성 지시]\n"
-            "직전 초안에서 아래와 같은 수치 변조 또는 무근거 조문/자산 인용이 적발되었습니다:\n"
-            f"{bullet_v}\n\n"
+            "직전 초안에서 아래와 같은 수치 변조·불리언 결론 모순 또는 무근거 조문/자산 인용이 적발되었습니다:\n"
+            f"{bullet_v}\n"
+            f"{bool_fix_lines}\n"
             "반드시 제공된 [근거 자산 #1..N] 범위 안의 실제 조문만 인용하고, "
-            "[DETERMINISTIC PYTHON VERIFIED RESULT]의 정확한 숫자를 단 1원·1%도 임의 반올림하거나 바꾸지 말고 정정된 최종 답변을 다시 작성하십시오."
+            "[DETERMINISTIC PYTHON VERIFIED RESULT]의 정확한 숫자와 True/False 판정 방향을 단 1원·1%·1개 결론도 뒤집거나 바꾸지 말고 정정된 최종 답변을 다시 작성하십시오."
         )
 
     if passed:
@@ -387,6 +599,8 @@ def verify_generated_answer_integrity(
             parts_ok.append(f"법령조문 {len(verified_articles)}건")
         if verified_l3_fields:
             parts_ok.append(f"L3 확정수치 {len(verified_l3_fields)}개 100% 일치")
+        if checked_booleans:
+            parts_ok.append(f"불리언 판정 {len(checked_booleans)}건 일치")
         detail_str = " · ".join(parts_ok) if parts_ok else "환각·인용오류 0건"
         badge_text = f"🛡️ 사후 무결성 검증 통과 ({detail_str})"
     else:
@@ -413,6 +627,11 @@ def verify_generated_answer_integrity(
             "corrupted_numbers": corrupted_numbers,
             "missing_all_l3_anchors": missing_all_l3_anchors,
             "ok": (len(corrupted_numbers) == 0 and not missing_all_l3_anchors),
+        },
+        "l3_boolean_check": {
+            "checked_booleans": checked_booleans,
+            "contradictions": boolean_contradictions,
+            "ok": len(boolean_contradictions) == 0,
         },
         "violations": violations,
         "correction_prompt": correction_prompt,
