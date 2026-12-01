@@ -18,6 +18,8 @@ from sovereign_open_core import (
     _extract_numeric_mentions,
     _normalize_audit_export_payload,
     _parse_docx_file_for_fts5,
+    _parse_hwpx_file_for_fts5,
+    _parse_pptx_file_for_fts5,
     _parse_xlsx_file_for_fts5,
     canonicalize_ooxml_zip_bytes,
     compare_two_documents_deterministic,
@@ -28,7 +30,11 @@ from sovereign_open_core import (
     extract_document_contract_deadlines,
     verify_generated_answer_integrity,
 )
-from sovereign_open_core.demo_samples import generate_demo_samples
+from sovereign_open_core.demo_samples import (
+    generate_case2_samples,
+    generate_case3_samples,
+    generate_demo_samples,
+)
 
 
 class TestSovereignOpenCore(unittest.TestCase):
@@ -264,6 +270,181 @@ class TestSovereignOpenCore(unittest.TestCase):
             pv_bad["l3_numeric_check"]["corrupted_numbers"][0]["drift_type"],
             "LARGE_NUMERIC_HALLUCINATION",
         )
+
+    def test_case2_defense_pptx_vmerge_notes_vs_eco_xlsx_e2e(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = generate_case2_samples(out_dir)
+            self.assertEqual(manifest["status"], "CASE2_SAMPLES_GENERATED")
+            self.assertEqual(len(manifest["files"]), 2)
+
+            pptx_path = out_dir / "01_방산전원모듈_기술규격서_Rev1.pptx"
+            xlsx_path = out_dir / "02_ECO_설계변경_원가통보서_Rev2.xlsx"
+            self.assertTrue(pptx_path.exists() and xlsx_path.exists())
+            # Canonical ZIP SHA-256 parity with published portfolio samples
+            self.assertEqual(hashlib.sha256(pptx_path.read_bytes()).hexdigest()[:12], "107a937bb4d5")
+            self.assertEqual(hashlib.sha256(xlsx_path.read_bytes()).hexdigest()[:12], "fd548e66afda")
+
+            title_a, body_a, _ = _parse_pptx_file_for_fts5(pptx_path)
+            title_b, body_b, _ = _parse_xlsx_file_for_fts5(xlsx_path)
+
+            # PPTX vMerge merged-cell specs + hidden presenter notesSlide1.xml recovery
+            self.assertIn("DEF-PSU-400", body_a)
+            self.assertIn("5kW", body_a)
+            self.assertIn("125℃", body_a)
+            self.assertIn("[발표자노트]", body_a)
+            self.assertIn("4,200만원", body_a)
+            self.assertIn("78500000", body_b)
+
+            # Stage 17 engineering spec & price/schedule 1:1 Delta
+            cmp_res = compare_two_documents_deterministic(
+                doc_a_id="CUSTOM-C2-Rev1",
+                doc_a_title=title_a,
+                doc_a_text=body_a,
+                doc_b_id="CUSTOM-C2-Rev2",
+                doc_b_title=title_b,
+                doc_b_text=body_b,
+            )
+            delta_vals = [f"{r['entity_display']}:{r['attribute']}={r['delta_display']}" for r in cmp_res["table_deltas"]]
+            self.assertTrue(any("DEF-PSU-400" in v and "+1,350만원" in v and "+20.77%" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("DEF-PSU-400" in v and "+18일" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("7.5kW" in str(r["doc_b_value"]) for r in cmp_res["table_deltas"]), cmp_res["table_deltas"])
+            self.assertTrue(any("155℃" in str(r["doc_b_value"]) for r in cmp_res["table_deltas"]), cmp_res["table_deltas"])
+
+            # Stage 19 reverse check: Rev.1 SAFE (0) vs Rev.2 CRITICAL (100, 5 rules)
+            risk_a = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C2-Rev1", title=title_a, doc_text=body_a)
+            risk_b = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C2-Rev2", title=title_b, doc_text=body_b)
+            self.assertEqual(risk_a["risk_score"], 0)
+            self.assertEqual(risk_b["risk_grade"], "CRITICAL")
+            self.assertEqual(risk_b["risk_score"], 100)
+            self.assertEqual(len(risk_b["findings"]), 5)
+
+            # Stage 21 statutory deadlines + RFC 5545 <=75B .ics + repeatable OOXML exports
+            dl_b = extract_document_contract_deadlines(
+                doc_id="CUSTOM-C2-Rev2",
+                title=title_b,
+                content=body_b,
+                reference_date=datetime.date(2026, 12, 1),
+            )
+            events = dl_b["events"] if isinstance(dl_b, dict) else dl_b
+            dates = {ev["deadline_date"] for ev in events}
+            self.assertIn("2026-12-28", dates)
+            self.assertIn("2027-01-07", dates)
+            self.assertIn("2027-02-26", dates)
+            ics_bytes = export_contract_deadlines_ics_bytes(events, "2026-12-01", "0" * 64)
+            for line in ics_bytes.splitlines():
+                self.assertLessEqual(len(line), 75)
+
+            norm = _normalize_audit_export_payload(
+                {
+                    "comparison": cmp_res,
+                    "risk_radar": {"ranked_documents": [risk_b, risk_a], "total_documents_scanned": 2},
+                    "deadline_radar": {"timeline_events": events, "total_events": len(events)},
+                    "include_risk_radar": True,
+                    "include_deadline_radar": True,
+                    "reference_date": "2026-12-01",
+                }
+            )
+            d1 = canonicalize_ooxml_zip_bytes(export_audit_report_docx_bytes(norm))
+            d2 = canonicalize_ooxml_zip_bytes(export_audit_report_docx_bytes(norm))
+            self.assertEqual(hashlib.sha256(d1).hexdigest(), hashlib.sha256(d2).hexdigest())
+
+    def test_case3_public_rfp_hwpx_nested_table_vs_cost_xlsx_e2e(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = generate_case3_samples(out_dir)
+            self.assertEqual(manifest["status"], "CASE3_SAMPLES_GENERATED")
+            self.assertEqual(len(manifest["files"]), 2)
+
+            hwpx_path = out_dir / "01_공공AI플랫폼_제안요청서_RFP.hwpx"
+            xlsx_path = out_dir / "02_내부_입찰원가산출서_v2.xlsx"
+            self.assertTrue(hwpx_path.exists() and xlsx_path.exists())
+            # Canonical HWPX / XLSX SHA-256 parity with published portfolio samples
+            self.assertEqual(hashlib.sha256(hwpx_path.read_bytes()).hexdigest()[:12], "b56e39137c3c")
+            self.assertEqual(hashlib.sha256(xlsx_path.read_bytes()).hexdigest()[:12], "86fb4aada07b")
+
+            # KS X 6101 HWPX ZIP spec: mimetype MUST be first entry with ZIP_STORED
+            with zipfile.ZipFile(hwpx_path) as zf:
+                infos = zf.infolist()
+                self.assertIsNone(zf.testzip())
+                self.assertEqual(infos[0].filename, "mimetype")
+                self.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
+
+            title_a, body_a, _ = _parse_hwpx_file_for_fts5(hwpx_path)
+            title_b, body_b, _ = _parse_xlsx_file_for_fts5(xlsx_path)
+
+            # Nested <hp:tbl> recursive lifting separates inner staffing table cleanly
+            self.assertIn("[한글(.hwpx) 내장 표 #1]", body_a)
+            self.assertIn("[한글(.hwpx) 내장 표 #2]", body_a)
+            self.assertIn("PUB-SW-01", body_a)
+            self.assertIn("ROLE-DEV-02", body_a)
+            self.assertIn("ROLE-FR-03", body_a)
+            self.assertIn("278400000", body_b)
+
+            # Stage 17 HWPX nested-table <-> 2-sheet XLSX 1:1 Delta (6/6 changes, 0 false adds/removes)
+            cmp_res = compare_two_documents_deterministic(
+                doc_a_id="CUSTOM-C3-RFP",
+                doc_a_title=title_a,
+                doc_a_text=body_a,
+                doc_b_id="CUSTOM-C3-Cost",
+                doc_b_title=title_b,
+                doc_b_text=body_b,
+            )
+            self.assertEqual(len(cmp_res["table_deltas"]), 6)
+            self.assertEqual(cmp_res["summary"]["added_table_items_count"], 0)
+            self.assertEqual(cmp_res["summary"]["removed_table_items_count"], 0)
+            delta_vals = [f"{r['entity_display']}:{r['attribute']}={r['delta_display']}" for r in cmp_res["table_deltas"]]
+            self.assertTrue(any("PUB-SW-01" in v and "+3,840만원" in v and "+16.0%" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("PUB-SW-01" in v and "+20일" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("PUB-HW-02" in v and "-600만원" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("ROLE-DEV-02" in v and "+70만원" in v for v in delta_vals), delta_vals)
+            self.assertTrue(any("ROLE-FR-03" in v and "+130만원" in v and "+25.0%" in v for v in delta_vals), delta_vals)
+
+            # Stage 19 reverse-symmetry: Client RFP CRITICAL (100, 6 rules) vs Internal Cost SAFE (0, 0 rules)
+            risk_rfp = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C3-RFP", title=title_a, doc_text=body_a)
+            risk_cost = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C3-Cost", title=title_b, doc_text=body_b)
+            self.assertEqual(risk_rfp["risk_grade"], "CRITICAL")
+            self.assertEqual(risk_rfp["risk_score"], 100)
+            self.assertEqual(len(risk_rfp["findings"]), 6)
+            self.assertEqual(risk_cost["risk_grade"], "SAFE")
+            self.assertEqual(risk_cost["risk_score"], 0)
+            self.assertEqual(len(risk_cost["findings"]), 0)
+
+            # Stage 21 statutory deadlines + RFC 5545 <=75B .ics + repeatable 5-sheet XLSX export
+            dl_a = extract_document_contract_deadlines(
+                doc_id="CUSTOM-C3-RFP",
+                title=title_a,
+                content=body_a,
+                reference_date=datetime.date(2026, 12, 1),
+            )
+            dl_b = extract_document_contract_deadlines(
+                doc_id="CUSTOM-C3-Cost",
+                title=title_b,
+                content=body_b,
+                reference_date=datetime.date(2026, 12, 1),
+            )
+            ev_all = (dl_a["events"] if isinstance(dl_a, dict) else dl_a) + (dl_b["events"] if isinstance(dl_b, dict) else dl_b)
+            dates = {ev["deadline_date"] for ev in ev_all}
+            self.assertIn("2027-04-30", dates)
+            self.assertIn("2027-05-20", dates)
+            self.assertIn("2029-04-30", dates)
+            ics_bytes = export_contract_deadlines_ics_bytes(ev_all, "2026-12-01", "0" * 64)
+            for line in ics_bytes.splitlines():
+                self.assertLessEqual(len(line), 75)
+
+            norm = _normalize_audit_export_payload(
+                {
+                    "comparison": cmp_res,
+                    "risk_radar": {"ranked_documents": [risk_rfp, risk_cost], "total_documents_scanned": 2},
+                    "deadline_radar": {"timeline_events": ev_all, "total_events": len(ev_all)},
+                    "include_risk_radar": True,
+                    "include_deadline_radar": True,
+                    "reference_date": "2026-12-01",
+                }
+            )
+            x1 = canonicalize_ooxml_zip_bytes(export_audit_report_xlsx_bytes(norm))
+            x2 = canonicalize_ooxml_zip_bytes(export_audit_report_xlsx_bytes(norm))
+            self.assertEqual(hashlib.sha256(x1).hexdigest(), hashlib.sha256(x2).hexdigest())
 
 
 if __name__ == "__main__":
