@@ -557,7 +557,7 @@ def verify_generated_answer_integrity(
                         for item in significant_unmatched
                         if not item[0].lower().endswith(("_days", "_months", "_years", "_count"))
                     ]
-                    if unit_s in ("%", "프로")
+                    if unit_s in ("%", "프로", "원", "만원", "만", "억원", "억", "천원", "천")
                     else significant_unmatched
                 )
                 if not dim_pool:

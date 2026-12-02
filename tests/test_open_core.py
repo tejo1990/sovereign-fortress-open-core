@@ -543,14 +543,15 @@ class TestSovereignOpenCore(unittest.TestCase):
         self.assertFalse(pv_mold["passed"])
         self.assertIn("unamortized_mold_claim_krw", pv_mold["correction_prompt"])
 
-        # 4) Citing both 35.67% and 5,600,000원 alongside statutory exemption passes Stage 10 100%
+        # 4) Citing both 35.67% and 5,600,000원 alongside statutory exemption passes Stage 10 100%,
+        #    even when statutory '10%' and '1억 원' do not appear in query_text/digest (no false collision vs contract_duration_days=180)
         pv_ok = verify_generated_answer_integrity(
             answer_text=(
                 "[근거 자산 #1] 주요 원재료 비중은 35.67%(0.3567)로 10% 이상이나, 하도급법 제3조 제4항 및 시행령 제3조 제4항에 따라 "
                 "1억 원 이하 소액계약(7,850만 원)은 납품대금 연동제 법정 의무 적용 제외 대상입니다. "
                 "당사자 합의 연동 참고 조정액은 5,600,000원(560만 원)입니다."
             ),
-            query_text=q_link,
+            query_text="하도급 계약금액 7,850만 원, 계약기간 180일, 주요 원재료비 2,800만 원, 상승률 20% 연동제",
             top_hits=[{"doc_id": "20261107-manufacturing", "title": "연동제", "digest": "하도급법 제3조 제4항 시행령 제3조 제4항"}],
             l3_runs=[l3_run],
         )
