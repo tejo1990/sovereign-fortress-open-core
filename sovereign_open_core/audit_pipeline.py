@@ -2503,8 +2503,8 @@ def evaluate_document_statutory_and_toxic_risks(
                 "UNPAID_SCOPE_CREEP_CLAUSE",
                 "HIGH",
                 22,
-                "하도급법 제4조 · 제12조의3 (부당특약 금지)",
-                "과업지시서(SOW) 외 추가 요구사항 무상 수행 강제 부당특약",
+                "하도급법 제4조 · 제12조의3 · 소프트웨어 진흥법 제50조(과업심의위)",
+                "과업지시서(SOW) 외 추가 요구사항 무상 수행 강제 부당특약 (공공 SW 사업은 과업심의위원회 심의·대가 조정 필수)",
                 ln,
             )
         if re.search(r"(원시\s*코드|소스\s*코드|지식재산권\s*일체|특허권\s*일체).*?(무상\s*귀속|발주처에?\s*단독\s*귀속|전부\s*양도)", ln):
@@ -2512,8 +2512,8 @@ def evaluate_document_statutory_and_toxic_risks(
                 "UNCOMPENSATED_FULL_IP_SEIZURE",
                 "HIGH",
                 22,
-                "하도급법 제12조의3 · 용역계약일반조건 제56조",
-                "배경기술·원시코드(Source Code) 및 지식재산권 일체의 발주처 무상 단독 귀속 독소조항",
+                "하도급법 제12조의3 · 용역계약일반조건 제56조 · 소프트웨어 진흥법 제59조",
+                "배경기술·원시코드(Source Code) 및 지식재산권 일체의 발주처 무상 단독 귀속 독소조항 (SW 진흥법 제59조 산출물 활용 보장·공동소유 원칙 위반)",
                 ln,
             )
         if re.search(r"3\.3\s*%.*?(출퇴근|근무시간|지휘\s*감독|전속\s*근무)|프리랜서.*?(09시|출근\s*의무|고정\s*석)", ln):
@@ -2521,8 +2521,41 @@ def evaluate_document_statutory_and_toxic_risks(
                 "DISGUISED_FREELANCER_LABOR_RECLASSIFICATION",
                 "HIGH",
                 22,
-                "근로기준법 제2조 · 퇴직급여법 제4조",
-                "3.3% 사업소득 계약이나 출퇴근·지휘감독 명시 — 근로자성 인정 시 퇴직금·주휴수당·4대보험 3년 소급 위험",
+                "근로기준법 제2조 · 퇴직급여법 제4조 · 파견법 제5조·제6조의2",
+                "3.3% 사업소득 계약이나 출퇴근·지휘감독 명시 — 근로자성 인정 시 퇴직금·주휴수당·4대보험 3년 소급 및 불법파견 직접고용의무 위험",
+                ln,
+            )
+        # R7. Public SW Excessive Defect Warranty > 1 year (`소프트웨어 진흥법 제60조 · 용역계약일반조건 제58조`)
+        if re.search(r"(소프트웨어|\bSW\b|제안요청서|\bRFP\b|용역계약|플랫폼|AI|시스템\s*연동)", raw_text, re.I):
+            m_sw_war = re.search(
+                r"하자\s*(?:담보|보수)(?:\s*책임)?\s*기간[^0-9\n]{0,18}(\d{1,2})\s*(년|개월)",
+                ln,
+            )
+            if m_sw_war:
+                w_num = int(m_sw_war.group(1))
+                w_unit = m_sw_war.group(2)
+                is_over_1y = (w_unit == "년" and w_num >= 2) or (w_unit == "개월" and w_num >= 24)
+                if is_over_1y:
+                    _add_finding(
+                        "PUBLIC_SW_EXCESSIVE_WARRANTY_OVER_1Y",
+                        "HIGH",
+                        18,
+                        "소프트웨어 진흥법 제60조 · 용역계약일반조건 제58조",
+                        f"공공 SW 하자담보 기간 {w_num}{w_unit} 약정 — 법정 표준(검수·인도일로부터 1년) 초과, 신규 기능 추가는 유상 유지관리 대상",
+                        ln,
+                    )
+        # R8. Public / Subcontract Price-Escalation (ESC) Blanket Exclusion (`국가계약법 제5조·제19조 · 시행령 제64조`)
+        if re.search(
+            r"물가\s*변동(?:\s*\(ESC\))?[^.\n]{0,36}(?:일체\s*배제|배제하며|조정[^\n.]{0,14}(?:배제|불가|없음|하지\s*아니))",
+            ln,
+            re.I,
+        ):
+            _add_finding(
+                "PUBLIC_ESC_EXCLUSION_UNFAIR_CLAUSE",
+                "HIGH",
+                20,
+                "국가계약법 제5조(부당특약)·제19조 · 시행령 제64조 (참조: 대법원 2012다74076 전합 · 2023나50434 확정)",
+                "물가변동(ESC) 계약금액 조정 일체 배제 특약 — 원칙적 유효(2012다74076 전합)하더라도 발주처 귀책 지연·현저한 불공정 시 부당특약 무효 다툼 대상 (입찰 전 삭제 질의 필수)",
                 ln,
             )
 
@@ -2602,15 +2635,28 @@ _CONTRACT_DATE_TOKEN_RE = re.compile(
 _DEADLINE_TYPE_LABELS: Dict[str, str] = {
     "DELIVERY_COMPLETION": "납품·인도·준공기일",
     "SUBCONTRACT_INSPECTION_10D": "하도급 10일 간주검수 기한",
+    "PUBLIC_INSPECTION_14D": "공공 14일 법정 검사기한",
     "INSPECTION_DEADLINE": "약정 검수기한",
     "CONTRACTUAL_PAYMENT_DUE": "약정 대금지급기한",
     "PAYMENT_DUE_DATE": "약정 대금지급일",
+    "PUBLIC_PAYMENT_5BD": "공공 5영업일 대가지급 기한",
     "SUBCONTRACT_PAYMENT_60D": "하도급 60일 법정 지급상한",
     "LEASE_RENEWAL_NOTICE_DEADLINE": "상가 갱신·조건변경 통지마감",
     "RENEWAL_NOTICE_DEADLINE": "자동연장·해지 사전통지 마감",
     "CONTRACT_EXPIRY": "계약·유지보수 만료일",
     "WARRANTY_EXPIRY": "하자담보·무상보증 만료일",
 }
+
+
+def _add_korean_business_days(start_dt: datetime.date, business_days: int) -> datetime.date:
+    """Adds N business days skipping Saturday (5) and Sunday (6) per State Contracts Act Decree Art. 58(6)."""
+    cur = start_dt
+    rem = max(0, int(business_days))
+    while rem > 0:
+        cur += datetime.timedelta(days=1)
+        if cur.weekday() < 5:
+            rem -= 1
+    return cur
 
 
 def _shift_calendar_months(dt: datetime.date, delta_months: int) -> datetime.date:
@@ -3021,6 +3067,42 @@ def extract_document_contract_deadlines(
                 item_label=i_lbls[0] if len(i_lbls) == 1 else "",
                 is_statutory_violation_alert=pay_violation,
             )
+
+            # 3a-pub. Public Procurement milestones (`국가계약법 시행령 제55조 14일 검사 · 제58조 청구 후 5영업일 지급`)
+            if re.search(
+                r"(국가계약법|지방계약법|용역계약일반조건|조달청|제안요청서|\bRFP\b|과업심의위원회|공공\s*조달|국정원|N2SF)",
+                clean_text,
+                re.I,
+            ):
+                pub_insp_14_dt = d_dt + datetime.timedelta(days=14)
+                pub_insp_violation = indef_insp or (
+                    contract_insp_days is not None and contract_insp_days > 14
+                )
+                pub_insp_note = (
+                    f" ⚠️[약정 {contract_insp_days}일 > 공공 법정 14일 초과 주의]"
+                    if (contract_insp_days is not None and contract_insp_days > 14)
+                    else ""
+                )
+                _add_event(
+                    "PUBLIC_INSPECTION_14D",
+                    pub_insp_14_dt,
+                    "국가계약법 시행령 제55조 (14일 검사)",
+                    f"{lbl_tag}이행완료 통지({d_dt.isoformat()}) + 14일 공공 법정 검사 완료기한{pub_insp_note}",
+                    ev_ln,
+                    source_kind="STATUTORY_DERIVED",
+                    item_label=i_lbls[0] if len(i_lbls) == 1 else "",
+                    is_statutory_violation_alert=pub_insp_violation,
+                )
+                pub_pay_5bd_dt = _add_korean_business_days(pub_insp_14_dt, 5)
+                _add_event(
+                    "PUBLIC_PAYMENT_5BD",
+                    pub_pay_5bd_dt,
+                    "국가계약법 시행령 제58조 (청구 후 5영업일 지급·토·공휴일 제외)",
+                    f"{lbl_tag}공공 검사완료({pub_insp_14_dt.isoformat()}) 후 청구일 기준 5영업일 대가지급 기한 (토·일 제외 산출, 법정공휴일 해당 시 순연)",
+                    ev_ln,
+                    source_kind="STATUTORY_DERIVED",
+                    item_label=i_lbls[0] if len(i_lbls) == 1 else "",
+                )
 
     # 3b. Commercial lease renewal window (`상임법 제10조·제10조의4`: E - 6m .. E - 1m) & contractual prior notice
     if expiry_anchors:

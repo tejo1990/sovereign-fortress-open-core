@@ -243,13 +243,13 @@ _L3_BOOLEAN_POLARITY_RULES: Dict[str, Dict[str, object]] = {
         "false_contradiction_re": re.compile(
             r"납품\s*대금\s*연동제[^\n.!?]{0,20}(?:강행\s*적용\s*됩|의무\s*적용\s*됩|적용\s*됩|대상\s*입)"
         ),
-        "false_hypothetical_re": re.compile(r"(?:10%\s*이상|이상인\s*경우|만약)"),
+        "false_hypothetical_re": re.compile(r"(?:10%\s*이상|이상인\s*경우|1억\s*원?\s*초과|90일\s*초과|만약)"),
         "true_contradiction_re": re.compile(
             r"납품\s*대금\s*연동제[^\n.!?]{0,20}(?:적용\s*되지\s*않|미적용|대상\s*아님|제외\s*됩|배제)"
         ),
-        "true_hypothetical_re": re.compile(r"(?:10%\s*미만|미만인\s*경우|소액|만약)"),
-        "expected_false": "주요 원재료 비중 10% 미만으로 납품대금 연동제 의무 대상 아님",
-        "expected_true": "주요 원재료 비중 10% 이상으로 납품대금 연동제 강행 적용(연동배제 특약 무효)",
+        "true_hypothetical_re": re.compile(r"(?:10%\s*미만|미만인\s*경우|1억\s*원?\s*이하|90일\s*이내|소액|단기|만약)"),
+        "expected_false": "주요 원재료 비중 10% 미만 또는 1억 원 이하 소액·90일 이내 단기 예외(하도급법 제3조 제4항·시행령 제3조 제3·4항)로 납품대금 연동제 법정 의무 대상 아님",
+        "expected_true": "주요 원재료 비중 10% 이상(하도급대금 1억 원 초과·계약기간 90일 초과)으로 납품대금 연동제 강행 적용(연동배제 특약 무효)",
     },
     "mold_lien_enforceable": {
         "label": "민법 제320조 금형 유치권 성립 여부",

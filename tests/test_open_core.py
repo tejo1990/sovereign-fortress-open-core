@@ -12,6 +12,7 @@ from eval_harness.eval_local_llm_vs_vault import compute_exact_sign_test
 from eval_harness.public_l3_oracles import (
     evaluate_commercial_lease_threshold,
     evaluate_subcontract_delay_interest,
+    evaluate_subcontract_linkage_bounds,
 )
 from sovereign_open_core import (
     _correct_krw_magnitude_shifts_from_query,
@@ -400,17 +401,24 @@ class TestSovereignOpenCore(unittest.TestCase):
             self.assertTrue(any("ROLE-DEV-02" in v and "+70만원" in v for v in delta_vals), delta_vals)
             self.assertTrue(any("ROLE-FR-03" in v and "+130만원" in v and "+25.0%" in v for v in delta_vals), delta_vals)
 
-            # Stage 19 reverse-symmetry: Client RFP CRITICAL (100, 6 rules) vs Internal Cost SAFE (0, 0 rules)
+            # Stage 19 reverse-symmetry: Client RFP CRITICAL (100, 8 rules incl. SW warranty>1y & ESC exclusion) vs Internal Cost SAFE (0, 0 rules)
             risk_rfp = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C3-RFP", title=title_a, doc_text=body_a)
             risk_cost = evaluate_document_statutory_and_toxic_risks(doc_id="CUSTOM-C3-Cost", title=title_b, doc_text=body_b)
             self.assertEqual(risk_rfp["risk_grade"], "CRITICAL")
             self.assertEqual(risk_rfp["risk_score"], 100)
-            self.assertEqual(len(risk_rfp["findings"]), 6)
+            self.assertEqual(len(risk_rfp["findings"]), 8)
+            rfp_by_rule = {f["rule_id"]: f for f in risk_rfp["findings"]}
+            self.assertIn("소프트웨어 진흥법 제50조", rfp_by_rule["UNPAID_SCOPE_CREEP_CLAUSE"]["statute_ref"])
+            self.assertIn("소프트웨어 진흥법 제59조", rfp_by_rule["UNCOMPENSATED_FULL_IP_SEIZURE"]["statute_ref"])
+            self.assertIn("파견법 제5조·제6조의2", rfp_by_rule["DISGUISED_FREELANCER_LABOR_RECLASSIFICATION"]["statute_ref"])
+            self.assertIn("소프트웨어 진흥법 제60조", rfp_by_rule["PUBLIC_SW_EXCESSIVE_WARRANTY_OVER_1Y"]["statute_ref"])
+            self.assertIn("2012다74076", rfp_by_rule["PUBLIC_ESC_EXCLUSION_UNFAIR_CLAUSE"]["statute_ref"])
+            self.assertNotIn("2017다276679", rfp_by_rule["PUBLIC_ESC_EXCLUSION_UNFAIR_CLAUSE"]["statute_ref"])
             self.assertEqual(risk_cost["risk_grade"], "SAFE")
             self.assertEqual(risk_cost["risk_score"], 0)
             self.assertEqual(len(risk_cost["findings"]), 0)
 
-            # Stage 21 statutory deadlines + RFC 5545 <=75B .ics + repeatable 5-sheet XLSX export
+            # Stage 21 statutory deadlines (incl. State Contracts Decree Art. 55 14d & Art. 58 5bd) + RFC 5545 <=75B .ics + repeatable 5-sheet XLSX export
             dl_a = extract_document_contract_deadlines(
                 doc_id="CUSTOM-C3-RFP",
                 title=title_a,
@@ -425,9 +433,14 @@ class TestSovereignOpenCore(unittest.TestCase):
             )
             ev_all = (dl_a["events"] if isinstance(dl_a, dict) else dl_a) + (dl_b["events"] if isinstance(dl_b, dict) else dl_b)
             dates = {ev["deadline_date"] for ev in ev_all}
+            ev_pairs = {(ev["event_type"], ev["deadline_date"]) for ev in ev_all}
             self.assertIn("2027-04-30", dates)
             self.assertIn("2027-05-20", dates)
             self.assertIn("2029-04-30", dates)
+            self.assertIn(("PUBLIC_INSPECTION_14D", "2027-05-14"), ev_pairs)
+            self.assertIn(("PUBLIC_PAYMENT_5BD", "2027-05-21"), ev_pairs)
+            self.assertIn(("PUBLIC_INSPECTION_14D", "2027-06-03"), ev_pairs)
+            self.assertIn(("PUBLIC_PAYMENT_5BD", "2027-06-10"), ev_pairs)
             ics_bytes = export_contract_deadlines_ics_bytes(ev_all, "2026-12-01", "0" * 64)
             for line in ics_bytes.splitlines():
                 self.assertLessEqual(len(line), 75)
@@ -445,6 +458,29 @@ class TestSovereignOpenCore(unittest.TestCase):
             x1 = canonicalize_ooxml_zip_bytes(export_audit_report_xlsx_bytes(norm))
             x2 = canonicalize_ooxml_zip_bytes(export_audit_report_xlsx_bytes(norm))
             self.assertEqual(hashlib.sha256(x1).hexdigest(), hashlib.sha256(x2).hexdigest())
+
+    def test_public_subcontract_linkage_small_amount_and_short_term_exemptions(self):
+        # 1) <= 100M KRW small-contract exemption (Subcontracting Act Art. 3(4) & Decree Art. 3(4))
+        small = evaluate_subcontract_linkage_bounds(78_500_000, 28_000_000, 0.20, contract_duration_days=180)
+        self.assertTrue(small["raw_material_share_meets_10pct"])
+        self.assertTrue(small["linkage_small_amount_exempt_le_100m"])
+        self.assertFalse(small["statutory_linkage_mandated_10pct"])
+        self.assertEqual(small["esc_or_linkage_adjustment_krw"], 0)
+        self.assertEqual(small["agreed_linkage_reference_adjustment_krw"], 5_600_000)
+        self.assertIn("시행령 제3조 제4항", small["linkage_exemption_warning"])
+
+        # 2) <= 90d short-term exemption (Decree Art. 3(3))
+        short = evaluate_subcontract_linkage_bounds(300_000_000, 100_000_000, 0.20, contract_duration_days=90)
+        self.assertTrue(short["linkage_short_term_exempt_le_90d"])
+        self.assertFalse(short["statutory_linkage_mandated_10pct"])
+        self.assertIn("시행령 제3조 제3항", short["linkage_exemption_warning"])
+
+        # 3) > 100M & > 90d standard mandatory linkage
+        mand = evaluate_subcontract_linkage_bounds(300_000_000, 100_000_000, 0.20, contract_duration_days=180)
+        self.assertTrue(mand["statutory_linkage_mandated_10pct"])
+        self.assertTrue(mand["private_linkage_triggered"])
+        self.assertEqual(mand["esc_or_linkage_adjustment_krw"], 20_000_000)
+        self.assertEqual(mand["linkage_exemption_warning"], "")
 
 
 if __name__ == "__main__":
