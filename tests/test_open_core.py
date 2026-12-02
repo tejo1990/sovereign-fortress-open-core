@@ -22,6 +22,7 @@ from sovereign_open_core import (
     _parse_hwpx_file_for_fts5,
     _parse_pptx_file_for_fts5,
     _parse_xlsx_file_for_fts5,
+    backfill_c4_manufacturing_args_from_query,
     canonicalize_ooxml_zip_bytes,
     compare_two_documents_deterministic,
     evaluate_document_statutory_and_toxic_risks,
@@ -481,6 +482,79 @@ class TestSovereignOpenCore(unittest.TestCase):
         self.assertTrue(mand["private_linkage_triggered"])
         self.assertEqual(mand["esc_or_linkage_adjustment_krw"], 20_000_000)
         self.assertEqual(mand["linkage_exemption_warning"], "")
+
+    def test_stage10_mold_moq_exclusion_and_c4_nl_parameter_backfill(self):
+        # 1) Deterministic C4 NL backfill recovers all 4 fields even when a 4B model emits args={}
+        q_link = (
+            "하도급 계약금액 7,850만 원, 계약기간 180일, 주요 원재료비 2,800만 원, "
+            "원재료 상승률 20%일 때 납품대금 연동제 법정 의무 적용 여부와 1억 원 이하 소액 예외 및 합의 참고 조정액을 판정해 줘"
+        )
+        filled, notes = backfill_c4_manufacturing_args_from_query({}, q_link)
+        self.assertEqual(filled["contract_amount_krw"], 78_500_000)
+        self.assertEqual(filled["raw_material_cost_krw"], 28_000_000)
+        self.assertAlmostEqual(filled["raw_material_price_change_rate"], 0.2, places=6)
+        self.assertEqual(filled["contract_duration_days"], 180)
+        self.assertEqual(len(notes), 4)
+
+        # Existing LLM-extracted non-None values must never be overwritten by backfill
+        partial, partial_notes = backfill_c4_manufacturing_args_from_query({"contract_amount_krw": 90_000_000}, q_link)
+        self.assertEqual(partial["contract_amount_krw"], 90_000_000)
+        self.assertEqual(partial["raw_material_cost_krw"], 28_000_000)
+        self.assertEqual(len(partial_notes), 3)
+
+        # Backfilled args unpack cleanly into the public C4 L3 oracle
+        l3_res = evaluate_subcontract_linkage_bounds(**filled)
+        self.assertAlmostEqual(l3_res["raw_material_cost_share"], 0.3567, places=4)
+        self.assertEqual(l3_res["agreed_linkage_reference_adjustment_krw"], 5_600_000)
+        self.assertTrue(l3_res["linkage_small_amount_exempt_le_100m"])
+        self.assertFalse(l3_res["statutory_linkage_mandated_10pct"])
+
+        # 2) Stage 10 excludes unasked mold/MOQ baseline fields on pure linkage queries and formats KRW/ratio directive
+        combined_result = dict(l3_res)
+        combined_result["unamortized_mold_claim_krw"] = 18_000_000
+        combined_result["moq_net_expected_profit_krw"] = -2_875_000
+        l3_run = {
+            "func": "evaluate_esc_mold_moq_and_csha_bounds",
+            "title": "납품대금 연동제·금형·MOQ 결정론적 계산기",
+            "resolved_args": filled,
+            "result": combined_result,
+        }
+        pv_omit = verify_generated_answer_integrity(
+            answer_text="[근거 자산 #1] 하도급법 제3조 제4항 및 시행령 제3조 제4항에 따라 1억 원 이하 소액계약은 연동제 의무 적용 제외 대상입니다.",
+            query_text=q_link,
+            top_hits=[{"doc_id": "20261107-manufacturing", "title": "연동제", "digest": "하도급법 제3조 제4항 시행령 제3조 제4항"}],
+            l3_runs=[l3_run],
+        )
+        self.assertFalse(pv_omit["passed"])
+        self.assertNotIn("unamortized_mold_claim_krw", pv_omit["violations"][0])
+        self.assertNotIn("unamortized_mold_claim_krw", pv_omit["correction_prompt"])
+        self.assertNotIn("moq_net_expected_profit_krw", pv_omit["correction_prompt"])
+        self.assertIn("[필수 인용 핵심 수치 교정", pv_omit["correction_prompt"])
+        self.assertIn("0.3567 (35.67%)", pv_omit["correction_prompt"])
+        self.assertIn("5,600,000원 (560만 원)", pv_omit["correction_prompt"])
+
+        # 3) Explicit 금형/유치권 query retains unamortized_mold_claim_krw in Stage 10 requirements
+        pv_mold = verify_generated_answer_integrity(
+            answer_text="[근거 자산 #1] 민법 제320조 금형 유치권이 성립합니다.",
+            query_text="금형 잔존가치 유치권 청구 가능액 계산해 줘",
+            top_hits=[{"doc_id": "20261107-manufacturing", "title": "금형", "digest": "민법 제320조 유치권"}],
+            l3_runs=[l3_run],
+        )
+        self.assertFalse(pv_mold["passed"])
+        self.assertIn("unamortized_mold_claim_krw", pv_mold["correction_prompt"])
+
+        # 4) Citing both 35.67% and 5,600,000원 alongside statutory exemption passes Stage 10 100%
+        pv_ok = verify_generated_answer_integrity(
+            answer_text=(
+                "[근거 자산 #1] 주요 원재료 비중은 35.67%(0.3567)로 10% 이상이나, 하도급법 제3조 제4항 및 시행령 제3조 제4항에 따라 "
+                "1억 원 이하 소액계약(7,850만 원)은 납품대금 연동제 법정 의무 적용 제외 대상입니다. "
+                "당사자 합의 연동 참고 조정액은 5,600,000원(560만 원)입니다."
+            ),
+            query_text=q_link,
+            top_hits=[{"doc_id": "20261107-manufacturing", "title": "연동제", "digest": "하도급법 제3조 제4항 시행령 제3조 제4항"}],
+            l3_runs=[l3_run],
+        )
+        self.assertTrue(pv_ok["passed"], pv_ok["violations"])
 
 
 if __name__ == "__main__":

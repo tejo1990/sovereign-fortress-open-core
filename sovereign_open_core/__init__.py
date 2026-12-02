@@ -19,5 +19,6 @@ from .audit_pipeline import (
 from .post_verifier import (
     _correct_krw_magnitude_shifts_from_query,
     _extract_numeric_mentions,
+    backfill_c4_manufacturing_args_from_query,
     verify_generated_answer_integrity,
 )

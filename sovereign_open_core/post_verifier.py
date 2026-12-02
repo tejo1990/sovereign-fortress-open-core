@@ -77,6 +77,66 @@ def _correct_krw_magnitude_shifts_from_query(
             corrections.append({"field": k, "llm_extracted": v, "corrected_krw": new_v})
     return fixed, corrections
 
+
+def backfill_c4_manufacturing_args_from_query(
+    raw_args: Dict[str, object], query_text: str
+) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    """
+    Deterministic Korean NL Parameter Backfill for C4 Subcontract Linkage / ESC L3 Calculators:
+    When a small local LLM (e.g. Qwen3-4B) omits explicit scenario parameters in Pass-1 JSON
+    autoformalization, recovers `contract_duration_days`, `contract_amount_krw`,
+    `raw_material_cost_krw`, and `raw_material_price_change_rate` directly from `query_text`
+    without overwriting any non-None field already extracted by the LLM.
+    """
+    fixed = dict(raw_args or {})
+    if not query_text:
+        return fixed, []
+    backfilled: List[Dict[str, object]] = []
+
+    if "contract_duration_days" not in fixed or fixed.get("contract_duration_days") is None:
+        m_cdur = re.search(r"(?:계약\s*기간|거래\s*기간|수\s*[·ㆍ]?\s*위탁\s*기간)[^\d\n]{0,8}(\d{1,4})\s*일", query_text)
+        if m_cdur:
+            d_dur = int(m_cdur.group(1))
+            if 1 <= d_dur <= 3650:
+                fixed["contract_duration_days"] = d_dur
+                backfilled.append({"field": "contract_duration_days", "nl_extracted": d_dur})
+
+    if "contract_amount_krw" not in fixed or fixed.get("contract_amount_krw") is None:
+        m_camt = re.search(
+            r"(?:하도급\s*)?(?:계약\s*금액|하도급\s*대금|납품\s*대금|도급\s*금액|공사\s*금액)"
+            r"[^\d\n]{0,10}([\d,.]+\s*(?:억(?:\s*[\d,.]+\s*만)?|만|천)?\s*원)",
+            query_text,
+        )
+        if m_camt:
+            c_amts = _extract_explicit_korean_krw_amounts(m_camt.group(1))
+            if c_amts:
+                c_val = int(round(c_amts[0]))
+                fixed["contract_amount_krw"] = c_val
+                backfilled.append({"field": "contract_amount_krw", "nl_extracted": c_val})
+
+    if "raw_material_cost_krw" not in fixed or fixed.get("raw_material_cost_krw") is None:
+        m_rmc = re.search(
+            r"(?:주요\s*)?원재료\s*(?:비|비용|금액|원가)"
+            r"[^\d\n]{0,10}([\d,.]+\s*(?:억(?:\s*[\d,.]+\s*만)?|만|천)?\s*원)",
+            query_text,
+        )
+        if m_rmc:
+            r_amts = _extract_explicit_korean_krw_amounts(m_rmc.group(1))
+            if r_amts:
+                r_val = int(round(r_amts[0]))
+                fixed["raw_material_cost_krw"] = r_val
+                backfilled.append({"field": "raw_material_cost_krw", "nl_extracted": r_val})
+
+    if "raw_material_price_change_rate" not in fixed or fixed.get("raw_material_price_change_rate") is None:
+        m_rmr = re.search(r"(?:원재료\s*)?(?:가격\s*)?(?:상승률|변동률|인상률)[^\d\n]{0,8}(\d+(?:\.\d+)?)\s*%", query_text)
+        if m_rmr:
+            r_rate = round(float(m_rmr.group(1)) / 100.0, 6)
+            if 0.0 < r_rate <= 5.0:
+                fixed["raw_material_price_change_rate"] = r_rate
+                backfilled.append({"field": "raw_material_price_change_rate", "nl_extracted": r_rate})
+
+    return fixed, backfilled
+
 _CITATION_TAG_RE = re.compile(r"\[?\s*근거\s*자산\s*#\s*(\d+)\s*(?:\|[^\]]*)?\]?")
 _STATUTE_ARTICLE_RE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 _VAULT_DOC_ID_RE = re.compile(r"\b(?:19|20)\d{6}-[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -373,6 +433,10 @@ def verify_generated_answer_integrity(
 
     # 3. L3 Deterministic Numeric Preservation Check
     auth_scalars: List[Tuple[str, float]] = []
+    q_low_for_l3 = (query_text or "").lower()
+    has_q_text_for_l3 = bool(q_low_for_l3.strip())
+    ask_mold_l3 = bool(re.search(r"금형|유치권|mold", q_low_for_l3))
+    ask_moq_l3 = bool(re.search(r"moq|최소\s*발주|재고", q_low_for_l3))
     context_known_vals: List[float] = [v for _, v, _ in _extract_numeric_mentions("\n".join(grounding_corpus_parts))]
     for r in runs_list:
         fn_name = str(r.get("func", "l3"))
@@ -384,6 +448,13 @@ def verify_generated_answer_integrity(
                 context_known_vals.append(v_arg * 100.0)
                 context_known_vals.append(v_arg * 12.0)
         for fpath, fval in _flatten_l3_numeric_outputs(r.get("result", {}), fn_name):
+            leaf_low = fpath.rsplit(".", 1)[-1].lower()
+            if has_q_text_for_l3 and leaf_low == "unamortized_mold_claim_krw" and not ask_mold_l3:
+                context_known_vals.append(fval)
+                continue
+            if has_q_text_for_l3 and leaf_low == "moq_net_expected_profit_krw" and not ask_moq_l3:
+                context_known_vals.append(fval)
+                continue
             auth_scalars.append((fpath, fval))
 
     ans_mentions = _extract_numeric_mentions(clean_ans)
@@ -480,7 +551,18 @@ def verify_generated_answer_integrity(
                     break
             # 2) Check <= 6% rounding drift or > 6% large monetary/rate hallucination against closest unmatched scalar
             if matched_err is None and all_unmatched_auth and significant_unmatched:
-                near_fp, near_v = min(significant_unmatched, key=lambda item: abs(aval - item[1]))
+                dim_pool = (
+                    [
+                        item
+                        for item in significant_unmatched
+                        if not item[0].lower().endswith(("_days", "_months", "_years", "_count"))
+                    ]
+                    if unit_s in ("%", "프로")
+                    else significant_unmatched
+                )
+                if not dim_pool:
+                    continue
+                near_fp, near_v = min(dim_pool, key=lambda item: abs(aval - item[1]))
                 rel_diff = abs(aval - near_v) / max(abs(near_v), 1.0)
                 is_monetary_or_rate = (
                     unit_s in ("원", "만원", "만", "억원", "억", "천원", "천", "%", "프로", "배")
@@ -509,6 +591,16 @@ def verify_generated_answer_integrity(
                 corrupted_numbers.append(matched_err)
                 break
 
+    echoed_input_leaves = {
+        str(k).lower()
+        for r in runs_list
+        if isinstance(r.get("resolved_args"), dict)
+        for k in r.get("resolved_args", {}).keys()  # type: ignore[union-attr]
+    }
+    prioritized_nz_scalars = sorted(
+        [(fp, fv) for fp, fv in auth_scalars if abs(fv) > 1e-12],
+        key=lambda item: 1 if item[0].rsplit(".", 1)[-1].lower() in echoed_input_leaves else 0,
+    )
     missing_all_l3_anchors = bool(len(auth_scalars) > 0 and len(verified_l3_fields) == 0)
     if corrupted_numbers:
         first_c = corrupted_numbers[0]
@@ -516,7 +608,8 @@ def verify_generated_answer_integrity(
             f"L3 파이썬 확정 수치 변조/반올림 왜곡 감지: 답변 '{first_c['claimed_display']}' ≠ 실제 {first_c['authoritative_field']}={first_c['authoritative_value']:,}"
         )
     elif missing_all_l3_anchors:
-        sample_req = ", ".join(f"{fp}={fv}" for fp, fv in auth_scalars[:3])
+        req_slice = (prioritized_nz_scalars or auth_scalars)[:3]
+        sample_req = ", ".join(f"{fp}={fv}" for fp, fv in req_slice)
         violations.append(f"L3 파이썬 검증 결과 수치가 본문 답변에 단 1개도 인용되지 않음 (필수 반영 후보: {sample_req})")
 
     # 4. L3 Deterministic Boolean Polarity Cross-Verification (Catches sign inversions like
@@ -574,6 +667,37 @@ def verify_generated_answer_integrity(
     correction_prompt = ""
     if not passed:
         bullet_v = "\n".join(f"- {v}" for v in violations)
+        num_fix_lines = ""
+        if missing_all_l3_anchors and auth_scalars:
+            fmt_anchors: List[str] = []
+            for fp, fv in (prioritized_nz_scalars or auth_scalars):
+                if abs(fv) <= 1e-12:
+                    continue
+                leaf = fp.rsplit(".", 1)[-1].lower()
+                if leaf.endswith("_krw"):
+                    abs_n = abs(fv)
+                    sign = "-" if fv < 0 else ""
+                    if abs_n >= 100_000_000:
+                        eok = int(abs_n // 100_000_000)
+                        rem_man = round((abs_n % 100_000_000) / 10_000)
+                        ko = f"{sign}{eok}억 {rem_man:,}만 원" if rem_man > 0 else f"{sign}{eok}억 원"
+                        fmt_anchors.append(f"  * {fp} = {round(fv):,}원 ({ko})")
+                    elif abs_n >= 10_000:
+                        fmt_anchors.append(f"  * {fp} = {round(fv):,}원 ({sign}{round(abs_n / 10_000):,}만 원)")
+                    else:
+                        fmt_anchors.append(f"  * {fp} = {round(fv):,}원")
+                elif re.search(r"(?:_share|_ratio|_rate|_prob)$", leaf) and 0.0 < abs(fv) <= 1.0:
+                    fmt_anchors.append(f"  * {fp} = {fv} ({fv * 100.0:.2f}%)")
+                else:
+                    fmt_anchors.append(f"  * {fp} = {fv:g}")
+                if len(fmt_anchors) >= 3:
+                    break
+            if fmt_anchors:
+                num_fix_lines = (
+                    "\n[필수 인용 핵심 수치 교정 (최소 2종 본문 의무 표기)]\n"
+                    + "\n".join(fmt_anchors)
+                    + "\n  → 예외·미적용(false) 판정이더라도 위 핵심 비율·금액 수치를 본문에 그대로 표기하십시오.\n"
+                )
         bool_fix_lines = ""
         if boolean_contradictions:
             directives = "\n".join(
@@ -584,8 +708,9 @@ def verify_generated_answer_integrity(
             bool_fix_lines = f"\n[필수 불리언 결론 교정]\n{directives}\n"
         correction_prompt = (
             "[🚨 사후 결정론적 무결성 역검증 위반 감지 — 즉시 교정 작성 지시]\n"
-            "직전 초안에서 아래와 같은 수치 변조·불리언 결론 모순 또는 무근거 조문/자산 인용이 적발되었습니다:\n"
+            "직전 초안에서 아래와 같은 수치 변조·누락·불리언 결론 모순 또는 무근거 조문/자산 인용이 적발되었습니다:\n"
             f"{bullet_v}\n"
+            f"{num_fix_lines}"
             f"{bool_fix_lines}\n"
             "반드시 제공된 [근거 자산 #1..N] 범위 안의 실제 조문만 인용하고, "
             "[DETERMINISTIC PYTHON VERIFIED RESULT]의 정확한 숫자와 True/False 판정 방향을 단 1원·1%·1개 결론도 뒤집거나 바꾸지 말고 정정된 최종 답변을 다시 작성하십시오."
