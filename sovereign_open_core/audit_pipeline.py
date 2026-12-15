@@ -2345,6 +2345,11 @@ def evaluate_document_statutory_and_toxic_risks(
             }
         )
 
+    has_lease_context = bool(re.search(r"(임대차|입점|매장|점포|월세|차임|권리금)", raw_text))
+    has_sw_context = bool(
+        re.search(r"(소프트웨어|\bSW\b|제안요청서|\bRFP\b|용역계약|플랫폼|AI|시스템\s*연동)", raw_text, re.I)
+    )
+
     for ln in lines:
         # R1. Subcontract payment > 60 days (`하도급법 제13조 제1항`)
         if re.search(r"(대금|잔금|기성금|기성대가|용역비|납품대금|지급기일|결제기일|어음\s*만기)", ln) and not re.search(
@@ -2476,8 +2481,8 @@ def evaluate_document_statutory_and_toxic_risks(
                 "권리금 회수기회 또는 10년 계약갱신요구권 사전 포기 특약 — 편면적 강행규정(제15조) 위반으로 당연 무효",
                 ln,
             )
-        if re.search(r"(백화점|대형마트|복합쇼핑몰|대규모점포|전대차|전차인|국유재산|공유재산)", ln) and re.search(
-            r"(임대차|입점|매장|점포|월세|차임|권리금)", raw_text
+        if has_lease_context and re.search(
+            r"(백화점|대형마트|복합쇼핑몰|대규모점포|전대차|전차인|국유재산|공유재산)", ln
         ):
             _add_finding(
                 "COMMERCIAL_LEASE_GOODWILL_EXCLUSION_ZONE",
@@ -2526,7 +2531,7 @@ def evaluate_document_statutory_and_toxic_risks(
                 ln,
             )
         # R7. Public SW Excessive Defect Warranty > 1 year (`소프트웨어 진흥법 제60조 · 용역계약일반조건 제58조`)
-        if re.search(r"(소프트웨어|\bSW\b|제안요청서|\bRFP\b|용역계약|플랫폼|AI|시스템\s*연동)", raw_text, re.I):
+        if has_sw_context:
             m_sw_war = re.search(
                 r"하자\s*(?:담보|보수)(?:\s*책임)?\s*기간[^0-9\n]{0,18}(\d{1,2})\s*(년|개월)",
                 ln,

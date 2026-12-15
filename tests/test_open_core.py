@@ -557,6 +557,59 @@ class TestSovereignOpenCore(unittest.TestCase):
         )
         self.assertTrue(pv_ok["passed"], pv_ok["violations"])
 
+    def test_stage19_risk_radar_scales_linearly_on_large_documents(self):
+        import time
+
+        # Non-SW / non-lease base block exercises the former O(N^2) raw_text full-scan worst case
+        base_block = (
+            "제1조 본 계약은 일반 제조 부품 납품 조건을 규정한다.\n"
+            "제2조 납품대금 지급기일은 검수 완료 후 90일로 한다.\n"
+            "제3조 지연이자는 지급하지 아니한다.\n"
+            "제4조 검수 기간은 납품 통지 후 30일로 정한다.\n"
+            "제5조 지체상금은 1일당 0.3%이며 총액 상한 없음으로 한다.\n"
+            "제6조 일반 품질 기준 및 포장 사양은 별첨 도면에 따른다.\n"
+        ) * 4
+
+        small_doc = base_block * 10
+        large_doc = base_block * 50
+
+        # Warm-up regex cache before timing
+        ref = evaluate_document_statutory_and_toxic_risks("ref", "ref.docx", base_block)
+
+        t0 = time.perf_counter()
+        res_small = evaluate_document_statutory_and_toxic_risks("s", "small.docx", small_doc)
+        dt_small = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        res_large = evaluate_document_statutory_and_toxic_risks("l", "large.docx", large_doc)
+        dt_large = time.perf_counter() - t1
+
+        # Exact semantic parity between 1x, 10x, and 50x documents
+        self.assertEqual(res_small["risk_score"], ref["risk_score"])
+        self.assertEqual(res_large["risk_score"], ref["risk_score"])
+        self.assertEqual(res_large["findings_count"], ref["findings_count"])
+
+        # 5x input growth: O(N) stays ~5x whereas O(N^2) explodes to ~25x
+        ratio = dt_large / max(dt_small, 1e-6)
+        self.assertLess(
+            ratio,
+            12.0,
+            f"Expected linear scaling (<12x for 5x size), got {ratio:.2f}x ({dt_small*1000:.2f}ms -> {dt_large*1000:.2f}ms)",
+        )
+        self.assertLess(dt_large, 0.25, f"50x scan took {dt_large*1000:.2f}ms (>250ms budget)")
+
+        # Hoisted whole-document context flags must preserve SW warranty and lease exclusion detection
+        ctx_doc = (
+            "본 문서는 공공 AI 플랫폼 제안요청서 및 백화점 입점 매장 임대차 조건을 포함한다.\n"
+            "하자담보책임 기간은 검수일로부터 3년으로 한다.\n"
+            "백화점 내 전대차 점포에 대한 권리금은 인정하지 아니한다.\n"
+        )
+        ctx_res = evaluate_document_statutory_and_toxic_risks("ctx", "ctx.docx", ctx_doc)
+        rule_ids = {f["rule_id"] for f in ctx_res["findings"]}
+        self.assertIn("PUBLIC_SW_EXCESSIVE_WARRANTY_OVER_1Y", rule_ids)
+        self.assertIn("COMMERCIAL_LEASE_GOODWILL_EXCLUSION_ZONE", rule_ids)
+        self.assertIn("COMMERCIAL_LEASE_ILLEGAL_RIGHTS_WAIVER", rule_ids)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
